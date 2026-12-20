@@ -16,6 +16,7 @@ from typing import (
     Mapping,
     Optional,
     Sequence,
+    Tuple,
     Type,
     Union,
 )
@@ -60,7 +61,11 @@ from langchain_oci.chat_models.providers import (
     OpenAIProvider,
     Provider,
 )
-from langchain_oci.common.auth import _resolve_timeout
+from langchain_oci.common.async_support import (
+    sync_client_retry_strategy,
+    sync_client_timeout,
+)
+from langchain_oci.common.auth import Seconds, _resolve_client_timeout
 from langchain_oci.common.param_compat import (
     PARAM_RETRY_ATTEMPTS,
     adjust_request_for_param_error,
@@ -756,6 +761,58 @@ class ChatOCIGenAI(ChatOCIGenAIAsyncMixin, BaseChatModel, OCIGenAIBase):
             signer = oci.signer.Signer.from_config(client_kwargs["config"])
         return signer
 
+    def _responses_api_timeout(self) -> Tuple[Optional[Seconds], Optional[Seconds]]:
+        """The ``(connect, read)`` timeout for a Responses API request.
+
+        The same setting the Chat API uses: the SDK client's timeout, which
+        ``timeout`` on the model sets and an injected client brings along
+        (``None`` entries mean no limit). A client without a usable timeout
+        leaves the default, ``OCI_REQUEST_TIMEOUT`` or ``(10, 240)``.
+        """
+        return _resolve_client_timeout(sync_client_timeout(self.client))
+
+    def _responses_api_retry_strategy(self) -> Any:
+        """The retry strategy for Responses API requests: the SDK client's."""
+        from oci import retry
+
+        strategy = sync_client_retry_strategy(self.client)
+        return strategy if strategy is not None else retry.DEFAULT_RETRY_STRATEGY
+
+    @staticmethod
+    def _responses_api_service_error(response: Any, url: str) -> ServiceError:
+        """Turn a failed Responses API response into the SDK's ``ServiceError``.
+
+        The Chat API raises ``ServiceError`` for every non-2xx answer, so the
+        REST path does the same: the retry strategy can read the status and
+        code, and callers handle both transports with one ``except``. The
+        body is read like the SDK does it, with OpenAI-style bodies nesting
+        the details under ``"error"``.
+        """
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        details: Dict[str, Any] = body if isinstance(body, dict) else {}
+        error_field = details.get("error")
+        nested: Dict[str, Any] = error_field if isinstance(error_field, dict) else {}
+        code = details.get("code") or nested.get("code") or str(response.status_code)
+        text = response.text if isinstance(response.text, str) else ""
+        message = (
+            details.get("message")
+            or nested.get("message")
+            or text
+            or getattr(response, "reason", "")
+        )
+        return ServiceError(
+            response.status_code,
+            code,
+            dict(response.headers or {}),
+            message,
+            operation_name="responses",
+            request_endpoint=f"POST {url}",
+            deserialized_data=details or None,
+        )
+
     def _call_responses_api(self, request_details: Any, stream: bool = False) -> Any:
         """Call OCI Responses REST API endpoint (/v1/responses) directly via HTTP.
 
@@ -764,6 +821,11 @@ class ChatOCIGenAI(ChatOCIGenAIAsyncMixin, BaseChatModel, OCIGenAIBase):
         - ``max_output_tokens`` (not ``max_tokens``)
         - ``compartment_id`` / ``top_k`` stay out of the body; the compartment
           is conveyed only via the ``opc-compartment-id`` header.
+
+        The request uses the SDK client's timeout and retry strategy, so
+        ``timeout`` and ``max_retries`` mean the same on both transports,
+        and a failed response raises ``oci.exceptions.ServiceError`` like the
+        Chat API does.
         """
         import requests as _requests
 
@@ -821,18 +883,26 @@ class ChatOCIGenAI(ChatOCIGenAIAsyncMixin, BaseChatModel, OCIGenAIBase):
                 if val is not None:
                     payload[api_key] = val
 
-        res = _requests.post(
-            url,
-            json=payload,
-            headers=headers,
-            auth=signer,
-            stream=stream,
-            # Unset keeps the previous single 240s value for this REST path.
-            timeout=(
-                _resolve_timeout(self.timeout) if self.timeout is not None else 240
-            ),
-        )
-        res.raise_for_status()
+        def post() -> Any:
+            res = _requests.post(
+                url,
+                json=payload,
+                headers=headers,
+                auth=signer,
+                stream=stream,
+                timeout=self._responses_api_timeout(),
+            )
+            try:
+                res.raise_for_status()
+            except _requests.HTTPError as http_error:
+                raise self._responses_api_service_error(res, url) from http_error
+            return res
+
+        # Retry exactly like the SDK client does for the Chat API: the
+        # client's retry strategy (``max_retries`` on the model sets it, an
+        # injected client brings its own) decides which statuses and
+        # connection errors are retried and how long to back off.
+        res = self._responses_api_retry_strategy().make_retrying_call(post)
 
         if stream:
             return res

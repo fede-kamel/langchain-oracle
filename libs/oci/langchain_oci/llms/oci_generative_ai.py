@@ -130,15 +130,23 @@ class OCIGenAIBase(BaseModel, ABC):
         Union[int, float, Tuple[Union[int, float], Union[int, float]]]
     ] = None
     """Request timeout in seconds: a read timeout, or a
-    ``(connect_timeout, read_timeout)`` tuple. Fractions of a second are kept
-    (``0.5`` is half a second). Defaults to ``(10, 240)``, or to the
-    ``OCI_REQUEST_TIMEOUT`` environment variable when it is set.
-    Ignored when ``client`` is passed."""
+    ``(connect_timeout, read_timeout)`` tuple of finite, positive numbers.
+    Fractions of a second are kept (``0.5`` is half a second). Defaults to
+    ``(10, 240)``, or to the ``OCI_REQUEST_TIMEOUT`` environment variable when
+    it is set. Applies to the Chat API, to the async client and to the
+    Responses API transport (``use_responses_api=True``) alike.
+
+    Ignored when ``client`` is passed: every transport then uses that
+    client's own timeout, including a ``None`` entry meaning no limit."""
 
     max_retries: Optional[int] = None
     """Maximum number of retries after the first attempt. ``None`` keeps the
     OCI SDK default retry strategy (up to 8 attempts); ``0`` disables retries.
-    Applies to sync and async calls. Ignored when ``client`` is passed.
+    Applies to sync and async calls and to the Responses API transport
+    (``use_responses_api=True``), which retries with the same strategy.
+    Ignored when ``client`` is passed: that client's retry strategy is used.
+    The aiohttp fallback transport, used only on SDKs without the native
+    async client, sends each request once and does not retry.
 
     This covers the OCI SDK's retries of the same request after a transient
     failure (throttling, 5xx, connection errors). It does not cover the

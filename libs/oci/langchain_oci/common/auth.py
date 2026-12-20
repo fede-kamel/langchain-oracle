@@ -3,6 +3,7 @@
 
 """Shared OCI authentication utilities."""
 
+import math
 import os
 from enum import Enum
 from typing import Any, Dict, Optional, Tuple, Union
@@ -31,14 +32,19 @@ Seconds = Union[int, float]
 TimeoutSpec = Union[Seconds, Tuple[Seconds, Seconds]]
 """A read timeout, or a ``(connect_timeout, read_timeout)`` pair."""
 
+ClientTimeout = Union[Seconds, Tuple[Optional[Seconds], Optional[Seconds]]]
+"""A timeout as an SDK client holds it: a pair may use ``None`` for no limit."""
+
 
 def _check_timeout_seconds(value: Any, what: str) -> Seconds:
-    """Return ``value`` when it is a positive number of seconds."""
+    """Return ``value`` when it is a finite, positive number of seconds."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(
             f"{what} must be a number of seconds, got {value!r}. Use a read "
             "timeout such as 30 or 0.5, or a (connect, read) tuple."
         )
+    if not math.isfinite(value):
+        raise ValueError(f"{what} must be a finite number of seconds, got {value!r}.")
     if value <= 0:
         raise ValueError(f"{what} must be greater than 0 seconds, got {value!r}.")
     return value
@@ -49,7 +55,9 @@ def _resolve_timeout(
 ) -> Tuple[Seconds, Seconds]:
     """Resolve timeout from parameter or OCI_REQUEST_TIMEOUT env var.
 
-    Fractional seconds are preserved: ``0.5`` becomes ``(10, 0.5)``.
+    Fractional seconds are preserved: ``0.5`` becomes ``(10, 0.5)``. Every
+    value must be a finite, positive number; ``nan`` and ``inf`` are rejected
+    here rather than failing later at the socket.
     """
     if timeout is not None:
         if isinstance(timeout, tuple):
@@ -72,7 +80,7 @@ def _resolve_timeout(
             raise ValueError(
                 f"OCI_REQUEST_TIMEOUT must be a number of seconds, got {env_timeout!r}."
             ) from None
-        if read_timeout.is_integer():
+        if math.isfinite(read_timeout) and read_timeout.is_integer():
             read_timeout = int(read_timeout)
         return (
             _DEFAULT_CONNECT_TIMEOUT,
@@ -80,6 +88,33 @@ def _resolve_timeout(
         )
 
     return (_DEFAULT_CONNECT_TIMEOUT, _DEFAULT_READ_TIMEOUT)
+
+
+def _resolve_client_timeout(
+    timeout: Optional[ClientTimeout] = None,
+) -> Tuple[Optional[Seconds], Optional[Seconds]]:
+    """Resolve a timeout taken from an existing SDK client.
+
+    Like :func:`_resolve_timeout`, but a ``None`` entry in a ``(connect,
+    read)`` pair is kept: the SDK (and ``requests``) read it as "no limit",
+    and a client configured with ``(0.5, None)`` must keep its half-second
+    connect limit and unbounded read when the async client inherits it. A
+    bare ``None`` still means "not configured" and resolves to the default.
+    """
+    if isinstance(timeout, tuple):
+        if len(timeout) != 2:
+            raise ValueError(
+                "timeout tuple must be (connect_timeout, read_timeout), "
+                f"got {timeout!r}."
+            )
+        connect, read = timeout
+        return (
+            None
+            if connect is None
+            else _check_timeout_seconds(connect, "connect timeout"),
+            None if read is None else _check_timeout_seconds(read, "read timeout"),
+        )
+    return _resolve_timeout(timeout)
 
 
 def _resolve_retry_strategy(max_retries: Optional[int] = None) -> Any:

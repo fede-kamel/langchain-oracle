@@ -33,7 +33,11 @@ import certifi
 import requests
 from oci.exceptions import ServiceError
 
-from langchain_oci.common.auth import Seconds, TimeoutSpec, _resolve_timeout
+from langchain_oci.common.auth import (
+    ClientTimeout,
+    Seconds,
+    _resolve_client_timeout,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -115,13 +119,15 @@ def sync_client_retry_strategy(client: Any) -> Optional[Any]:
     return None
 
 
-def sync_client_timeout(client: Any) -> Optional[TimeoutSpec]:
+def sync_client_timeout(client: Any) -> Optional[ClientTimeout]:
     """Return the ``(connect, read)`` timeout the sync SDK client was built with.
 
     The async client shares the sync client's timeout (``timeout`` on the
-    model sets it). Anything that is not a number of seconds or a pair of
-    them -- for example the attribute of a mocked or hand-written client --
-    is ignored, which leaves the default in place.
+    model sets it). A number or a pair of numbers is forwarded, and so is a
+    pair with ``None`` entries, which the SDK reads as "no limit" (a client
+    built with ``(0.5, None)`` keeps its half-second connect limit and its
+    unbounded read). Anything else -- for example the attribute of a mocked
+    or hand-written client -- is ignored, which leaves the default in place.
     """
     timeout = getattr(getattr(client, "base_client", None), "timeout", None)
     if _is_seconds(timeout):
@@ -129,9 +135,10 @@ def sync_client_timeout(client: Any) -> Optional[TimeoutSpec]:
     if (
         isinstance(timeout, tuple)
         and len(timeout) == 2
-        and all(_is_seconds(value) for value in timeout)
+        and all(value is None or _is_seconds(value) for value in timeout)
+        and any(value is not None for value in timeout)
     ):
-        return cast(Tuple[Seconds, Seconds], timeout)
+        return cast(Tuple[Optional[Seconds], Optional[Seconds]], timeout)
     return None
 
 
@@ -168,7 +175,7 @@ class OCIAsyncClient:
 
     Timeouts follow the sync client: ``timeout`` (or the
     ``OCI_REQUEST_TIMEOUT`` environment variable) resolves through
-    :func:`langchain_oci.common.auth._resolve_timeout` to a
+    :func:`langchain_oci.common.auth._resolve_client_timeout` to a
     ``(connect, read)`` pair -- ``(10, 240)`` by default -- and is passed
     to the native client at construction. The fallback transport applies
     the same pair as separate connect and socket-read limits, with no
@@ -186,7 +193,7 @@ class OCIAsyncClient:
         service_endpoint: str,
         signer: Any,
         config: Optional[Dict[str, Any]] = None,
-        timeout: Optional[TimeoutSpec] = None,
+        timeout: Optional[ClientTimeout] = None,
         retry_strategy: Optional[Any] = None,
     ):
         """Initialize the async client.
@@ -197,10 +204,12 @@ class OCIAsyncClient:
             config: OCI config dictionary (used for API_KEY auth when signer is None).
             timeout: Request timeout -- a read timeout in seconds or a
                 ``(connect, read)`` tuple, exactly as accepted by
-                ``create_oci_client_kwargs``. Defaults to the
+                ``create_oci_client_kwargs``; a ``None`` entry in the tuple
+                means no limit, as on an SDK client. Defaults to the
                 ``OCI_REQUEST_TIMEOUT`` environment variable, then (10, 240).
-                Pass the sync client's ``base_client.timeout`` so both
-                transports share one setting.
+                Pass the sync client's ``base_client.timeout`` (see
+                :func:`sync_client_timeout`) so both transports share one
+                setting.
             retry_strategy: OCI SDK retry strategy for the native async
                 client. Pass the sync client's ``retry_strategy`` (see
                 :func:`sync_client_retry_strategy`) so both retry alike.
@@ -209,7 +218,9 @@ class OCIAsyncClient:
         self.service_endpoint = service_endpoint.rstrip("/")
         self.signer = signer
         self.config = config or {}
-        self.timeout: Tuple[Seconds, Seconds] = _resolve_timeout(timeout)
+        self.timeout: Tuple[Optional[Seconds], Optional[Seconds]] = (
+            _resolve_client_timeout(timeout)
+        )
         self.retry_strategy = retry_strategy
         self._session: Optional[aiohttp.ClientSession] = None
         self._ensure_signer()

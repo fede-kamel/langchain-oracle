@@ -2,6 +2,7 @@
 # Licensed under the Universal Permissive License v 1.0 as shown at https://oss.oracle.com/licenses/upl/
 """Unit tests for the ``timeout`` and ``max_retries`` client settings."""
 
+import json
 from typing import Any, Dict, Optional
 from unittest.mock import MagicMock, patch
 
@@ -15,9 +16,11 @@ from langchain_oci.common.async_support import (
     OCIAsyncClient,
     OCIAsyncRequestError,
     sync_client_retry_strategy,
+    sync_client_timeout,
 )
 from langchain_oci.common.auth import (
     _resolve_retry_strategy,
+    _resolve_timeout,
     create_oci_client_kwargs,
 )
 
@@ -424,3 +427,242 @@ class TestAsyncFallbackTimeout:
 
         timeout = sent["timeout"]
         assert (timeout.total, timeout.sock_connect, timeout.sock_read) == (None, 5, 60)
+
+
+def _mock_client() -> MagicMock:
+    """A stand-in SDK client with the attributes the async client reads."""
+    client = MagicMock()
+    client.base_client.signer = MagicMock()
+    client.base_client.config = {}
+    client.base_client.timeout = MagicMock()  # not a usable timeout
+    client.retry_strategy = None
+    return client
+
+
+# --- review round 2 ---------------------------------------------------------
+
+
+class TestFiniteTimeouts:
+    @pytest.mark.parametrize(
+        "timeout",
+        [
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            (float("nan"), 5),
+            (5, float("inf")),
+        ],
+    )
+    def test_constructor_values_must_be_finite(self, timeout: Any) -> None:
+        with pytest.raises(ValueError, match="finite"):
+            _resolve_timeout(timeout)
+
+    @pytest.mark.parametrize("value", ["nan", "inf", "-inf", "Infinity"])
+    def test_env_values_must_be_finite(
+        self, monkeypatch: pytest.MonkeyPatch, value: str
+    ) -> None:
+        monkeypatch.setenv("OCI_REQUEST_TIMEOUT", value)
+        with pytest.raises(ValueError, match="finite"):
+            _resolve_timeout(None)
+
+    def test_inherited_pairs_must_be_finite_too(self) -> None:
+        from langchain_oci.common.auth import _resolve_client_timeout
+
+        with pytest.raises(ValueError, match="finite"):
+            _resolve_client_timeout((float("inf"), None))
+
+
+class TestInheritedUnboundedTimeouts:
+    """A client built with ``(0.5, None)`` keeps its unlimited read."""
+
+    @pytest.mark.parametrize("timeout", [(0.5, None), (None, 30), (None, 0.25)])
+    def test_pairs_with_none_are_forwarded_from_the_client(self, timeout: Any) -> None:
+        client = MagicMock()
+        client.base_client.timeout = timeout
+        assert sync_client_timeout(client) == timeout
+
+    def test_a_fully_unbounded_pair_keeps_the_default(self) -> None:
+        client = MagicMock()
+        client.base_client.timeout = (None, None)
+        assert sync_client_timeout(client) is None
+
+    def test_the_async_client_keeps_the_none_entry(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("OCI_REQUEST_TIMEOUT", raising=False)
+        client = _mock_client()
+        client.base_client.timeout = (0.5, None)
+        llm = ChatOCIGenAI(
+            model_id="meta.llama-3.3-70b-instruct",
+            client=client,
+            service_endpoint=ENDPOINT,
+        )
+        assert llm._async_client.timeout == (0.5, None)
+
+    def test_the_fallback_transport_reads_none_as_no_limit(self) -> None:
+        from langchain_oci.common.async_support import OCIAsyncClient
+
+        async_client = OCIAsyncClient(ENDPOINT, signer=MagicMock(), timeout=(0.5, None))
+        limits = async_client._fallback_timeout(None)
+        assert (limits.connect, limits.sock_read) == (0.5, None)
+
+    def test_the_constructor_argument_still_rejects_none_entries(self) -> None:
+        with pytest.raises(ValueError, match="read timeout must be a number"):
+            _resolve_timeout((0.5, None))  # type: ignore[arg-type]
+
+
+def _http_response(status: int, body: Any, headers: Any = None) -> Any:
+    """A minimal stand-in for ``requests.Response``."""
+    import requests
+
+    response = MagicMock()
+    response.status_code = status
+    response.headers = headers or {"opc-request-id": "req-1"}
+    response.json.return_value = body
+    response.text = json.dumps(body)
+    response.reason = "error" if status >= 400 else "OK"
+    response.encoding = None
+    if status >= 400:
+        response.raise_for_status.side_effect = requests.HTTPError(f"{status}")
+    else:
+        response.raise_for_status.return_value = None
+        response.iter_lines.return_value = iter([])
+    return response
+
+
+_RESPONSES_OK = {
+    "model": "openai.gpt-6.2",
+    "output": [{"content": [{"type": "output_text", "text": "ok"}]}],
+    "usage": {"input_tokens": 1, "output_tokens": 1},
+}
+
+
+def _responses_llm(client: Any, **kwargs: Any) -> ChatOCIGenAI:
+    return ChatOCIGenAI(
+        model_id="openai.gpt-6.2",
+        client=client,
+        service_endpoint=ENDPOINT,
+        compartment_id="ocid1.compartment.oc1..test",
+        use_responses_api=True,
+        **kwargs,
+    )
+
+
+class TestResponsesApiTransport:
+    """The REST path honours the same timeout and retry contract as the SDK."""
+
+    @pytest.fixture(autouse=True)
+    def _no_backoff(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import time
+
+        monkeypatch.setattr(time, "sleep", lambda *_: None)
+        monkeypatch.delenv("OCI_REQUEST_TIMEOUT", raising=False)
+
+    def test_uses_the_injected_clients_timeout_not_the_field(self) -> None:
+        import oci
+
+        client = _mock_client()
+        client.base_client.timeout = (0.5, 30)
+        client.retry_strategy = oci.retry.NoneRetryStrategy()
+        llm = _responses_llm(client, timeout=5)
+
+        with patch(
+            "requests.post", return_value=_http_response(200, _RESPONSES_OK)
+        ) as post:
+            llm.invoke("hi")
+
+        assert post.call_args.kwargs["timeout"] == (0.5, 30)
+
+    def test_keeps_a_none_entry_from_the_client(self) -> None:
+        client = _mock_client()
+        client.base_client.timeout = (0.5, None)
+        llm = _responses_llm(client)
+
+        with patch(
+            "requests.post", return_value=_http_response(200, _RESPONSES_OK)
+        ) as post:
+            llm.invoke("hi")
+
+        assert post.call_args.kwargs["timeout"] == (0.5, None)
+
+    def test_a_client_without_a_usable_timeout_gets_the_default(self) -> None:
+        llm = _responses_llm(_mock_client())
+
+        with patch(
+            "requests.post", return_value=_http_response(200, _RESPONSES_OK)
+        ) as post:
+            llm.invoke("hi")
+
+        assert post.call_args.kwargs["timeout"] == (10, 240)
+
+    def test_retries_a_429_as_many_times_as_the_client_strategy_allows(self) -> None:
+        client = _mock_client()
+        client.retry_strategy = _resolve_retry_strategy(2)
+        llm = _responses_llm(client)
+        throttled = _http_response(429, {"code": "TooManyRequests", "message": "slow"})
+
+        with patch("requests.post", return_value=throttled) as post:
+            with pytest.raises(ServiceError) as exc_info:
+                llm.invoke("hi")
+
+        assert post.call_count == 3
+        assert exc_info.value.status == 429
+        assert exc_info.value.code == "TooManyRequests"
+        assert exc_info.value.message == "slow"
+
+    def test_recovers_when_a_retry_succeeds(self) -> None:
+        client = _mock_client()
+        client.retry_strategy = _resolve_retry_strategy(2)
+        llm = _responses_llm(client)
+        throttled = _http_response(429, {"code": "TooManyRequests", "message": "slow"})
+
+        with patch(
+            "requests.post", side_effect=[throttled, _http_response(200, _RESPONSES_OK)]
+        ) as post:
+            result = llm.invoke("hi")
+
+        assert result.content == "ok"
+        assert post.call_count == 2
+
+    def test_max_retries_zero_sends_once(self) -> None:
+        import oci
+
+        client = _mock_client()
+        client.retry_strategy = oci.retry.NoneRetryStrategy()
+        llm = _responses_llm(client)
+        throttled = _http_response(429, {"code": "TooManyRequests", "message": "slow"})
+
+        with patch("requests.post", return_value=throttled) as post:
+            with pytest.raises(ServiceError):
+                llm.invoke("hi")
+
+        assert post.call_count == 1
+
+    def test_a_400_is_not_retried_and_keeps_the_nested_message(self) -> None:
+        client = _mock_client()
+        client.retry_strategy = _resolve_retry_strategy(3)
+        llm = _responses_llm(client)
+        body = {"error": {"message": "Invalid 'temperature'", "code": "invalid_value"}}
+
+        with patch("requests.post", return_value=_http_response(400, body)) as post:
+            with pytest.raises(ServiceError) as exc_info:
+                llm.invoke("hi")
+
+        assert post.call_count == 1
+        assert exc_info.value.status == 400
+        assert exc_info.value.code == "invalid_value"
+        assert exc_info.value.message == "Invalid 'temperature'"
+        assert exc_info.value.args[0]["error"]["code"] == "invalid_value"
+
+    def test_streaming_retries_the_same_way(self) -> None:
+        client = _mock_client()
+        client.retry_strategy = _resolve_retry_strategy(1)
+        llm = _responses_llm(client)
+        throttled = _http_response(503, {"code": "Unavailable", "message": "later"})
+
+        with patch("requests.post", return_value=throttled) as post:
+            with pytest.raises(ServiceError) as exc_info:
+                list(llm.stream("hi"))
+
+        assert post.call_count == 2
+        assert exc_info.value.status == 503
