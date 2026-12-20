@@ -16,6 +16,7 @@ from typing import (
     Mapping,
     Optional,
     Sequence,
+    Tuple,
     Type,
     Union,
 )
@@ -121,6 +122,42 @@ def _build_chat_completions_headers(compartment_id: str) -> Dict[str, str]:
     return {COMPARTMENT_ID_HEADER: compartment_id}
 
 
+# Values the OCI Generative AI chat API accepts for ``reasoning_effort``
+# (upper case on the wire). Used as a fallback when the installed SDK does not
+# expose the ``REASONING_EFFORT_*`` constants on ``GenericChatRequest``.
+_REASONING_EFFORTS: Tuple[str, ...] = ("NONE", "MINIMAL", "LOW", "MEDIUM", "HIGH")
+
+
+def _supported_reasoning_efforts() -> Tuple[str, ...]:
+    """Return the ``reasoning_effort`` values the installed OCI SDK accepts."""
+    try:
+        from oci.generative_ai_inference import models
+    except ImportError:
+        return _REASONING_EFFORTS
+    efforts = tuple(
+        value
+        for name, value in vars(models.GenericChatRequest).items()
+        if name.startswith("REASONING_EFFORT_") and isinstance(value, str)
+    )
+    return efforts or _REASONING_EFFORTS
+
+
+def _normalize_reasoning_effort(value: Any) -> str:
+    """Map a LangChain-style effort (``"low"``) to the OCI wire value (``"LOW"``).
+
+    The OCI SDK validates ``reasoning_effort`` against upper-case constants
+    and rejects the lower-case values LangChain users pass to every other chat
+    model, so accept any case and raise one clear error for anything else.
+    """
+    supported = _supported_reasoning_efforts()
+    if isinstance(value, str) and value.strip().upper() in supported:
+        return value.strip().upper()
+    options = ", ".join(repr(effort.lower()) for effort in supported)
+    raise ValueError(
+        f"reasoning_effort must be one of {options} (any letter case), got {value!r}."
+    )
+
+
 class ChatOCIGenAI(ChatOCIGenAIAsyncMixin, BaseChatModel, OCIGenAIBase):
     """ChatOCIGenAI chat model integration.
 
@@ -141,6 +178,9 @@ class ChatOCIGenAI(ChatOCIGenAIAsyncMixin, BaseChatModel, OCIGenAIBase):
             ``usage_metadata`` (default True), matching non-streaming calls.
         model_kwargs: Optional[Dict]
             Keyword arguments to pass to the specific model used, e.g., temperature, max_tokens.
+        reasoning_effort: Optional[str]
+            Reasoning effort for reasoning models: "none", "minimal", "low",
+            "medium" or "high" (any letter case).
 
     Key init args - client params:
         service_endpoint: str
@@ -216,6 +256,19 @@ class ChatOCIGenAI(ChatOCIGenAIAsyncMixin, BaseChatModel, OCIGenAIBase):
     max_tokens: Optional[int] = None
     """Maximum number of tokens to generate.
     Takes precedence over model_kwargs["max_tokens"]."""
+
+    reasoning_effort: Optional[str] = None
+    """Constrains effort on reasoning for reasoning models.
+
+    Accepts the standard LangChain values ``"none"``, ``"minimal"``,
+    ``"low"``, ``"medium"`` and ``"high"`` in any letter case and sends the
+    upper-case value the OCI API expects; ``.bind(reasoning_effort=...)``
+    overrides it per call. Takes precedence over
+    model_kwargs["reasoning_effort"]. Cohere models have no reasoning effort
+    option and raise a ``ValueError``; other models that do not reason return
+    the service's own error. On the Responses API transport it is sent as
+    ``reasoning: {"effort": ...}``.
+    """
 
     stop: Optional[List[str]] = None
     """Default stop sequences, used when a call doesn't pass its own."""
@@ -346,6 +399,8 @@ class ChatOCIGenAI(ChatOCIGenAIAsyncMixin, BaseChatModel, OCIGenAIBase):
             _model_kwargs["temperature"] = self.temperature
         if self.max_tokens is not None:
             _model_kwargs["max_tokens"] = self.max_tokens
+        if self.reasoning_effort is not None:
+            _model_kwargs["reasoning_effort"] = self.reasoning_effort
 
         if stop is None:
             stop = self.stop
@@ -353,6 +408,12 @@ class ChatOCIGenAI(ChatOCIGenAIAsyncMixin, BaseChatModel, OCIGenAIBase):
             _model_kwargs[self._provider.stop_sequence_key] = stop
 
         chat_params = {**_model_kwargs, **kwargs, **oci_params}
+
+        # LangChain callers write "low"; the OCI SDK only accepts "LOW".
+        if chat_params.get("reasoning_effort") is not None:
+            chat_params["reasoning_effort"] = _normalize_reasoning_effort(
+                chat_params["reasoning_effort"]
+            )
 
         # Apply provider-specific parameter transformations
         # (e.g. OpenAIProvider maps max_tokens -> max_completion_tokens here)
@@ -819,6 +880,12 @@ class ChatOCIGenAI(ChatOCIGenAIAsyncMixin, BaseChatModel, OCIGenAIBase):
                 val = getattr(chat_req, sdk_attr, None)
                 if val is not None:
                     payload[api_key] = val
+
+            # The Responses API nests the effort (lower case) under
+            # ``reasoning``, where chat completions take ``reasoning_effort``.
+            effort = getattr(chat_req, "reasoning_effort", None)
+            if effort is not None:
+                payload["reasoning"] = {"effort": str(effort).lower()}
 
         res = _requests.post(
             url,

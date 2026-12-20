@@ -83,7 +83,8 @@ class CohereProvider(Provider):
         Cohere chat requests on OCI Generative AI have no log-probability
         option, so ``logprobs`` / ``top_logprobs`` / ``log_probs`` raise a
         clear error instead of being silently dropped. ``logprobs=False`` is
-        accepted and removed.
+        accepted and removed. ``CohereChatRequest`` has no ``reasoning_effort``
+        either, so a set value raises the same way.
         """
         result = dict(params)
         requested = {
@@ -96,6 +97,12 @@ class CohereProvider(Provider):
                 "Cohere models on OCI Generative AI do not support logprobs; "
                 "remove logprobs/top_logprobs or use a Generic-API model "
                 "(e.g. meta.llama-*, openai.*, xai.*)."
+            )
+        if result.pop("reasoning_effort", None) is not None:
+            raise ValueError(
+                "Cohere models on OCI Generative AI do not support "
+                "reasoning_effort; remove it or use a reasoning model "
+                "(e.g. openai.*, xai.*-reasoning)."
             )
         return result
 

@@ -396,6 +396,34 @@ does not include them in streaming events); some models do not produce them
 have no log-probability option, and Gemini models accept the option but never
 return log probabilities, so both raise a `ValueError` if you request them.
 
+### 8. Reasoning Effort
+
+Reasoning models (OpenAI GPT-5 and later, xAI Grok `*-reasoning`) take the
+standard LangChain `reasoning_effort` parameter, as a constructor argument or a
+call option. Values are `"none"`, `"minimal"`, `"low"`, `"medium"` and `"high"`
+in any letter case; the upper-case value the OCI API expects is sent for you:
+
+```python
+from langchain_oci import ChatOCIGenAI
+
+llm = ChatOCIGenAI(
+    model_id="openai.gpt-5",
+    service_endpoint="https://inference.generativeai.us-chicago-1.oci.oraclecloud.com",
+    compartment_id="MY_COMPARTMENT_ID",
+    reasoning_effort="low",
+)
+llm.invoke("What is 17 * 23?")                       # sent as reasoning_effort=LOW
+llm.bind(reasoning_effort="high").invoke("Prove it")  # per-call override
+```
+
+Notes: the parameter takes precedence over `model_kwargs["reasoning_effort"]`,
+whose value is normalised the same way; an unknown value raises a `ValueError`
+listing the accepted ones before any request is sent; Cohere models have no
+reasoning effort option and raise a `ValueError`, while other models that do
+not reason return the service's own error. With `use_responses_api=True` the
+value is sent as `reasoning: {"effort": "low"}`, which is what the Responses
+API expects.
+
 ## Deepagents + Datastores (Integration Points)
 
 The deepagents integration in `langchain-oci` is built around datastore adapters (`ADB`, `OpenSearch`) and auto-generated tools (`stats`, hybrid `search`, `get_document`).
