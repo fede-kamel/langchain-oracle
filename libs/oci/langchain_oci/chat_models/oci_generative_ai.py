@@ -19,6 +19,7 @@ from typing import (
     Tuple,
     Type,
     Union,
+    cast,
 )
 
 import httpx
@@ -890,7 +891,8 @@ class ChatOCIGenAI(ChatOCIGenAIAsyncMixin, BaseChatModel, OCIGenAIBase):
                 headers=headers,
                 auth=signer,
                 stream=stream,
-                timeout=self._responses_api_timeout(),
+                # requests accepts a None entry (no limit); its stubs do not.
+                timeout=cast(Any, self._responses_api_timeout()),
             )
             try:
                 res.raise_for_status()

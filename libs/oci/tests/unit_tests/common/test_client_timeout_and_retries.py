@@ -523,7 +523,9 @@ def _http_response(status: int, body: Any, headers: Any = None) -> Any:
     response.reason = "error" if status >= 400 else "OK"
     response.encoding = None
     if status >= 400:
-        response.raise_for_status.side_effect = requests.HTTPError(f"{status}")
+        response.raise_for_status.side_effect = requests.HTTPError(
+            f"{status}", response=response
+        )
     else:
         response.raise_for_status.return_value = None
         response.iter_lines.return_value = iter([])
