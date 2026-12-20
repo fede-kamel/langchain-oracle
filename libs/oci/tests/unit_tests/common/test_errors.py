@@ -493,8 +493,8 @@ class TestCustomSubtypes:
 
         assert isinstance(translated, _TenantTransientError)
         assert isinstance(translated, _standard("ModelRateLimitError"))
-        assert translated.tenant == "acme"  # type: ignore[attr-defined]
-        assert translated.status == 429  # type: ignore[attr-defined]
+        assert translated.tenant == "acme"
+        assert translated.status == 429
         assert translated.args == error.args
         assert str(translated) == str(error)
 
@@ -523,18 +523,22 @@ class TestCustomSubtypes:
         assert translate_oci_error(error) is error
 
 
+_NEVER: bool = False
+
+
 def _async_llm(monkeypatch: pytest.MonkeyPatch, error: Exception) -> ChatOCIGenAI:
     """A chat model whose async transport raises ``error`` like the native client."""
     from langchain_oci.common import async_support
 
     def fake_chat_async(self: Any, *args: Any, **kwargs: Any) -> Any:
         async def gen() -> Any:
+            if _NEVER:  # keeps this an async generator without yielding
+                yield None
             if isinstance(error, ServiceError):
                 raise OCIAsyncRequestError(
                     error.status, async_support._service_error_body(error)
                 ) from error
             raise error
-            yield  # pragma: no cover - makes this an async generator
 
         return gen()
 
