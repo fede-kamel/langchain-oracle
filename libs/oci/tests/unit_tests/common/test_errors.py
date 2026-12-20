@@ -377,3 +377,239 @@ class TestChatModel:
             llm.invoke("hello")
 
         assert exc_info.value.args[0]["error"]["code"] == "context_length_exceeded"
+
+
+# --- review round 2 ---------------------------------------------------------
+
+# A request to an endpoint whose URL happens to contain an overflow marker.
+# Only the service's own code/message may decide the classification.
+MISLEADING_ENDPOINT = (
+    "https://inference.generativeai.us-chicago-1.oci.oraclecloud.com"
+    "/20231130/actions/chat?trace=context_length_exceeded"
+)
+
+
+def _misleading_bad_parameter_error() -> ServiceError:
+    return ServiceError(
+        400,
+        "InvalidParameter",
+        {"opc-request-id": "req-1"},
+        BAD_PARAMETER,
+        operation_name="chat",
+        request_endpoint=MISLEADING_ENDPOINT,
+        target_service="generative_ai_inference",
+    )
+
+
+class _TenantTransientError(TransientServiceError):
+    """A custom transient error with a constructor argument of its own."""
+
+    def __init__(
+        self, status: int, code: str, headers: dict, message: str, tenant: str
+    ) -> None:
+        super().__init__(status, code, headers, message)
+        self.tenant = tenant
+
+
+class TestTransportParity:
+    def test_request_metadata_is_not_read_on_the_sync_path(self) -> None:
+        translated = translate_oci_error(_misleading_bad_parameter_error())
+        assert isinstance(translated, _standard("ModelInvalidRequestError"))
+        assert not isinstance(translated, _standard("ContextOverflowError"))
+
+    def test_request_metadata_is_not_read_on_the_async_path(self) -> None:
+        """The native async transport serialises the whole ServiceError."""
+        from langchain_oci.common.async_support import _service_error_body
+
+        error = _misleading_bad_parameter_error()
+        body = _service_error_body(error)
+        assert "context_length_exceeded" in body  # the endpoint is in there
+
+        translated = translate_oci_error(OCIAsyncRequestError(400, body))
+        assert isinstance(translated, _standard("ModelInvalidRequestError"))
+        assert not isinstance(translated, _standard("ContextOverflowError"))
+
+    @pytest.mark.parametrize(
+        ("message", "expected"),
+        [
+            (OPENAI_OVERFLOW, "ContextOverflowError"),
+            (GOOGLE_OVERFLOW, "ContextOverflowError"),
+            (COHERE_OVERFLOW, "ContextOverflowError"),
+            (BAD_PARAMETER, "ModelInvalidRequestError"),
+        ],
+    )
+    def test_both_transports_classify_the_same_error_alike(
+        self, message: str, expected: str
+    ) -> None:
+        from langchain_oci.common.async_support import _service_error_body
+
+        error = _service_error(400, message, request_endpoint=MISLEADING_ENDPOINT)
+        sync_translated = translate_oci_error(error)
+        async_translated = translate_oci_error(
+            OCIAsyncRequestError(400, _service_error_body(error))
+        )
+        assert isinstance(sync_translated, _standard(expected))
+        assert isinstance(async_translated, _standard(expected))
+
+    def test_nested_error_in_a_serialised_body_is_read(self) -> None:
+        from langchain_oci.common.async_support import _service_error_body
+
+        error = ServiceError(
+            400,
+            None,
+            {},
+            None,
+            request_endpoint=MISLEADING_ENDPOINT,
+            deserialized_data={
+                "error": {
+                    "message": "Input tokens exceed the configured limit",
+                    "code": "context_length_exceeded",
+                }
+            },
+        )
+        translated = translate_oci_error(
+            OCIAsyncRequestError(400, _service_error_body(error))
+        )
+        assert isinstance(translated, _standard("ContextOverflowError"))
+
+    def test_a_body_that_is_not_json_is_read_as_text(self) -> None:
+        translated = translate_oci_error(
+            OCIAsyncRequestError(400, "too many tokens: size limit exceeded")
+        )
+        assert isinstance(translated, _standard("ContextOverflowError"))
+
+    def test_a_json_body_without_an_overflow_is_an_invalid_request(self) -> None:
+        translated = translate_oci_error(
+            OCIAsyncRequestError(400, '{"code": "400", "message": "bad temperature"}')
+        )
+        assert isinstance(translated, _standard("ModelInvalidRequestError"))
+
+
+class TestCustomSubtypes:
+    def test_a_subtype_with_its_own_constructor_is_translated(self) -> None:
+        error = _TenantTransientError(429, "429", {}, "Too many requests", "acme")
+
+        translated = translate_oci_error(error)
+
+        assert isinstance(translated, _TenantTransientError)
+        assert isinstance(translated, _standard("ModelRateLimitError"))
+        assert translated.tenant == "acme"  # type: ignore[attr-defined]
+        assert translated.status == 429  # type: ignore[attr-defined]
+        assert translated.args == error.args
+        assert str(translated) == str(error)
+
+    def test_the_original_state_is_kept_for_the_sdk_type(self) -> None:
+        error = _misleading_bad_parameter_error()
+        translated = translate_oci_error(error)
+        for name in (
+            "status",
+            "code",
+            "headers",
+            "message",
+            "operation_name",
+            "request_endpoint",
+            "target_service",
+            "request_id",
+        ):
+            assert getattr(translated, name) == getattr(error, name), name
+        assert str(translated) == str(error)
+
+    def test_an_untranslatable_subtype_propagates_unchanged(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        error = _TenantTransientError(429, "429", {}, "Too many requests", "acme")
+        monkeypatch.setattr(errors, "_clone_as", lambda *_: None)
+
+        assert translate_oci_error(error) is error
+
+
+def _async_llm(monkeypatch: pytest.MonkeyPatch, error: Exception) -> ChatOCIGenAI:
+    """A chat model whose async transport raises ``error`` like the native client."""
+    from langchain_oci.common import async_support
+
+    def fake_chat_async(self: Any, *args: Any, **kwargs: Any) -> Any:
+        async def gen() -> Any:
+            if isinstance(error, ServiceError):
+                raise OCIAsyncRequestError(
+                    error.status, async_support._service_error_body(error)
+                ) from error
+            raise error
+            yield  # pragma: no cover - makes this an async generator
+
+        return gen()
+
+    monkeypatch.setattr(async_support.OCIAsyncClient, "chat_async", fake_chat_async)
+    client = MagicMock()
+    client.base_client.signer = MagicMock()
+    client.base_client.config = {}
+    client.base_client.sanitize_for_serialization = lambda obj: {}
+    return ChatOCIGenAI(
+        model_id="meta.llama-3.3-70b-instruct",
+        client=client,
+        service_endpoint="https://example.invalid",
+    )
+
+
+class TestChatModelAsync:
+    async def test_ainvoke_does_not_read_request_metadata(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        llm = _async_llm(monkeypatch, _misleading_bad_parameter_error())
+
+        with pytest.raises(_standard("ModelInvalidRequestError")) as exc_info:
+            await llm.ainvoke("hello")
+
+        assert not isinstance(exc_info.value, _standard("ContextOverflowError"))
+        assert isinstance(exc_info.value, OCIAsyncRequestError)
+        assert exc_info.value.status == 400
+
+    async def test_astream_does_not_read_request_metadata(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        llm = _async_llm(monkeypatch, _misleading_bad_parameter_error())
+
+        with pytest.raises(_standard("ModelInvalidRequestError")) as exc_info:
+            async for _ in llm.astream("hello"):
+                pass
+
+        assert not isinstance(exc_info.value, _standard("ContextOverflowError"))
+
+    async def test_ainvoke_classifies_a_real_overflow(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        llm = _async_llm(
+            monkeypatch,
+            _service_error(400, OPENAI_OVERFLOW, request_endpoint=MISLEADING_ENDPOINT),
+        )
+
+        with pytest.raises(_standard("ContextOverflowError")):
+            await llm.ainvoke("hello")
+
+
+class TestChatModelCustomSubtype:
+    def _llm(self, error: Exception) -> ChatOCIGenAI:
+        client = MagicMock()
+        client.chat.side_effect = error
+        return ChatOCIGenAI(model_id="meta.llama-3.3-70b-instruct", client=client)
+
+    def test_invoke_keeps_a_custom_transient_subtype(self) -> None:
+        llm = self._llm(
+            _TenantTransientError(429, "429", {}, "Too many requests", "acme")
+        )
+
+        with pytest.raises(_TenantTransientError) as exc_info:
+            llm.invoke("hello")
+
+        assert isinstance(exc_info.value, _standard("ModelRateLimitError"))
+        assert exc_info.value.tenant == "acme"
+        assert exc_info.value.status == 429
+
+    def test_stream_keeps_a_custom_transient_subtype(self) -> None:
+        llm = self._llm(
+            _TenantTransientError(503, "503", {}, "Service unavailable", "acme")
+        )
+
+        with pytest.raises(_TenantTransientError) as exc_info:
+            list(llm.stream("hello"))
+
+        assert isinstance(exc_info.value, _standard("ModelAPIError"))

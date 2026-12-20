@@ -20,6 +20,7 @@ supported: there the original error is raised unchanged.
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, Dict, Iterator, NoReturn, Optional, Tuple, Type
 
@@ -42,16 +43,6 @@ _CONTEXT_OVERFLOW_PATTERN = re.compile(
     r"|input token count exceeds"
     r"|too many tokens",
     re.IGNORECASE,
-)
-
-_SERVICE_ERROR_KWARGS = (
-    "original_request",
-    "operation_name",
-    "api_reference_link",
-    "target_service",
-    "request_endpoint",
-    "client_version",
-    "timestamp",
 )
 
 _translated_types: Dict[Tuple[type, type], type] = {}
@@ -93,12 +84,45 @@ def _service_error_text(error: ServiceError) -> str:
     The SDK sets ``code`` and ``message`` from the top level of the response
     body. OpenAI-style bodies nest them under ``"error"`` instead, so the top
     level is empty and the details live in ``error.args[0]["error"]``. Both
-    places are read.
+    places are read; nothing else from ``args[0]`` (the request endpoint,
+    the operation name, the troubleshooting tips) takes part.
     """
-    parts = [str(error.code or ""), str(error.message or "")]
     details = error.args[0] if error.args else None
+    return _error_details_text(
+        details if isinstance(details, dict) else {},
+        code=error.code,
+        message=error.message,
+    )
+
+
+def _async_error_text(error: OCIAsyncRequestError) -> str:
+    """Collect the text that identifies the condition of an async error.
+
+    ``body`` is the response body on the aiohttp transport and, on the
+    native transport, the ``ServiceError`` details serialised by
+    ``_service_error_body``. A JSON body is read like a ``ServiceError``
+    (``code``, ``message`` and the nested OpenAI-style ``error``), so the
+    request metadata it also carries cannot be mistaken for the service's
+    message. A body that is not JSON is used as it is.
+    """
+    try:
+        details = json.loads(error.body) if error.body else None
+    except ValueError:
+        details = None
     if isinstance(details, dict):
-        parts.extend(_nested_error_text(details.get("error")))
+        return _error_details_text(details)
+    return error.body or ""
+
+
+def _error_details_text(
+    details: Dict[str, Any], code: Any = None, message: Any = None
+) -> str:
+    """Join the code, message and nested error fields of an error body."""
+    parts = [
+        str(code if code is not None else details.get("code") or ""),
+        str(message if message is not None else details.get("message") or ""),
+    ]
+    parts.extend(_nested_error_text(details.get("error")))
     return " ".join(part for part in parts if part)
 
 
@@ -138,14 +162,36 @@ def _translated_type(original: type, standard: type) -> type:
     return _translated_types[key]
 
 
+def _clone_as(error: BaseException, translated_type: type) -> Optional[BaseException]:
+    """Return ``error`` as an instance of ``translated_type``, state included.
+
+    The instance is created without running ``__init__``: a custom
+    ``ServiceError`` subtype may need constructor arguments this module
+    cannot know, and the state is already there. ``args`` and every
+    instance attribute (``status``, ``code``, ``headers``, ``message``,
+    ``body`` and whatever the subtype added) are copied over, so ``str()``,
+    attribute access and ``except`` clauses see exactly what they saw before.
+    Returns ``None`` when the copy is not possible, so the caller can fall
+    back to the original error.
+    """
+    try:
+        translated = translated_type.__new__(translated_type, *error.args)
+        translated.args = error.args
+        translated.__dict__.update(error.__dict__)
+    except Exception:
+        return None
+    return translated
+
+
 def translate_oci_error(error: BaseException) -> BaseException:
     """Return the standard-exception form of an OCI error.
 
     The result is an instance of both the original error type and the matching
-    ``langchain_core.exceptions.ModelError`` subclass. ``error`` itself is
-    returned when it is not an OCI request error, when its status has no
-    standard counterpart, or when the installed ``langchain-core`` does not
-    define the standard exceptions.
+    ``langchain_core.exceptions.ModelError`` subclass, with the original
+    error's state. ``error`` itself is returned when it is not an OCI request
+    error, when its status has no standard counterpart, when the installed
+    ``langchain-core`` does not define the standard exceptions, or when its
+    type cannot be combined with the standard one.
     """
     model_error = _standard_error("ModelError")
     if model_error is None or isinstance(error, model_error):
@@ -153,32 +199,18 @@ def translate_oci_error(error: BaseException) -> BaseException:
 
     if isinstance(error, ServiceError):
         standard = _standard_error_for(error.status, _service_error_text(error))
-        if standard is None:
-            return error
-        kwargs = {
-            name: getattr(error, name, None)
-            for name in _SERVICE_ERROR_KWARGS
-            if getattr(error, name, None) is not None
-        }
-        translated: BaseException = _translated_type(type(error), standard)(
-            error.status, error.code, error.headers, error.message, **kwargs
-        )
-        # The SDK merges the response body into args[0]; keep it as it was so
-        # nothing the original error reported (for example the nested
-        # OpenAI-style "error" object) is lost, and str() is unchanged.
-        translated.args = error.args
-        return translated
+    elif isinstance(error, OCIAsyncRequestError):
+        standard = _standard_error_for(error.status, _async_error_text(error))
+    else:
+        return error
+    if standard is None:
+        return error
 
-    if isinstance(error, OCIAsyncRequestError):
-        standard = _standard_error_for(error.status, error.body)
-        if standard is None:
-            return error
-        translated = _translated_type(OCIAsyncRequestError, standard)(
-            error.status, error.body
-        )
-        return translated
-
-    return error
+    try:
+        translated_type = _translated_type(type(error), standard)
+    except TypeError:
+        return error
+    return _clone_as(error, translated_type) or error
 
 
 def raise_translated(error: BaseException) -> NoReturn:
