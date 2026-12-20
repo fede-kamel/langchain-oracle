@@ -6,7 +6,7 @@
 import json
 import re
 import uuid
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from langchain_core.messages import AIMessage, BaseMessage, ToolCall, ToolMessage
 from langchain_core.utils.pydantic import is_basemodel_subclass
@@ -168,23 +168,55 @@ class OCIUtils:
             "maxContains",
         }
     )
+    # Keywords whose meaning depends on other keywords in the same schema
+    # object. ``additionalProperties`` only covers names that ``properties``
+    # and ``patternProperties`` in its own schema do not, ``items`` only the
+    # positions ``prefixItems`` does not, and so on. A referenced definition
+    # and the keywords next to the ``$ref`` are separate schema objects, so a
+    # keyword from one side must not be inlined next to its counterpart from
+    # the other: the pair below lists (dependent keyword, keywords it reads).
+    _SCHEMA_SCOPED_KEYWORDS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+        ("additionalProperties", ("properties", "patternProperties")),
+        ("unevaluatedProperties", ("properties", "patternProperties")),
+        ("items", ("prefixItems",)),
+        ("additionalItems", ("items", "prefixItems")),
+        ("unevaluatedItems", ("items", "prefixItems")),
+        ("minContains", ("contains",)),
+        ("maxContains", ("contains",)),
+        ("then", ("if",)),
+        ("else", ("if",)),
+    )
 
     @staticmethod
-    def merge_ref_siblings(
-        resolved: Dict[str, Any], siblings: Dict[str, Any], ref: str
-    ) -> Dict[str, Any]:
+    def merge_ref_siblings(resolved: Any, siblings: Dict[str, Any], ref: str) -> Any:
         """Apply the keywords found next to a ``$ref`` to its inlined definition.
 
         JSON Schema allows keywords alongside ``$ref``; both the referenced
         definition and the siblings apply. Annotations from the siblings
         replace the definition's. A bound set on both sides combines into the
         stricter value, ``required`` into the union and ``enum`` into the
-        intersection. Any other keyword set differently on both sides cannot
-        be expressed in one inlined schema and raises ``ValueError``.
+        intersection (by JSON equality, so ``true`` and ``1`` differ). Any
+        other keyword set differently on both sides, or a keyword whose
+        meaning would change by sharing a schema object with the other side
+        (``additionalProperties`` next to a new ``patternProperties``, ...),
+        cannot be expressed in one inlined schema and raises ``ValueError``.
+
+        A boolean definition is kept: ``false`` accepts nothing whatever the
+        siblings add, and ``true`` leaves exactly the siblings.
         """
+        if resolved is False:
+            return False
+        if resolved is True:
+            return dict(siblings)
+        if not isinstance(resolved, dict):
+            raise ValueError(
+                f"'$ref': '{ref}' points at {resolved!r}, which is not a schema "
+                "object or boolean."
+            )
+        OCIUtils._check_ref_sibling_scopes(resolved, siblings, ref)
         merged = dict(resolved)
         for key, value in siblings.items():
-            if key not in merged or merged[key] == value:
+            if key not in merged or OCIUtils._json_equal(merged[key], value):
                 merged[key] = value
                 continue
             current = merged[key]
@@ -199,13 +231,15 @@ class OCIUtils:
             ):
                 merged[key] = min(current, value)
             elif key == "required" and OCIUtils._both_lists(current, value):
-                merged[key] = list(current) + [v for v in value if v not in current]
+                merged[key] = list(current) + [
+                    v for v in value if not OCIUtils._json_in(v, current)
+                ]
             elif (
                 key == "enum"
                 and OCIUtils._both_lists(current, value)
-                and any(v in value for v in current)
+                and any(OCIUtils._json_in(v, value) for v in current)
             ):
-                merged[key] = [v for v in current if v in value]
+                merged[key] = [v for v in current if OCIUtils._json_in(v, value)]
             else:
                 raise ValueError(
                     f"Schema keyword '{key}' is set to {value!r} next to "
@@ -217,6 +251,40 @@ class OCIUtils:
         return merged
 
     @staticmethod
+    def _check_ref_sibling_scopes(
+        resolved: Dict[str, Any], siblings: Dict[str, Any], ref: str
+    ) -> None:
+        """Reject an inlining that would change what a scoped keyword covers.
+
+        ``additionalProperties: false`` in a definition rejects every name its
+        own ``properties``/``patternProperties`` do not list. Inlined next to
+        a sibling ``patternProperties`` it would start to permit the matching
+        names, so the merged schema accepts what the original rejected. The
+        same holds for the other pairs in ``_SCHEMA_SCOPED_KEYWORDS``, in
+        both directions.
+        """
+        for dependent, inputs in OCIUtils._SCHEMA_SCOPED_KEYWORDS:
+            for own, other in ((resolved, siblings), (siblings, resolved)):
+                if dependent not in own:
+                    continue
+                for name in inputs:
+                    if name not in other or OCIUtils._json_equal(
+                        other[name], own.get(name)
+                    ):
+                        continue
+                    sibling_key, definition_key = (
+                        (name, dependent) if own is resolved else (dependent, name)
+                    )
+                    raise ValueError(
+                        f"Schema keyword '{sibling_key}' next to '$ref': '{ref}' "
+                        f"and '{definition_key}' in the referenced definition "
+                        "apply to separate schema objects, and their meaning "
+                        "would change if they were inlined into one. OCI "
+                        "Generative AI does not support '$ref'; move both "
+                        "keywords into the definition or drop one of them."
+                    )
+
+    @staticmethod
     def _both_numbers(a: Any, b: Any) -> bool:
         return all(
             isinstance(v, (int, float)) and not isinstance(v, bool) for v in (a, b)
@@ -225,6 +293,34 @@ class OCIUtils:
     @staticmethod
     def _both_lists(a: Any, b: Any) -> bool:
         return isinstance(a, list) and isinstance(b, list)
+
+    @staticmethod
+    def _json_equal(a: Any, b: Any) -> bool:
+        """Compare two JSON values the way JSON Schema does.
+
+        Python treats ``True == 1`` and ``1 == 1.0``; JSON Schema equality
+        keeps booleans apart from numbers (``true`` is not ``1``) but makes
+        ``1`` and ``1.0`` the same number.
+        """
+        if isinstance(a, bool) or isinstance(b, bool):
+            return isinstance(a, bool) and isinstance(b, bool) and a == b
+        if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+            return a == b
+        if isinstance(a, list) and isinstance(b, list):
+            return len(a) == len(b) and all(
+                OCIUtils._json_equal(x, y) for x, y in zip(a, b)
+            )
+        if isinstance(a, dict) and isinstance(b, dict):
+            return a.keys() == b.keys() and all(
+                OCIUtils._json_equal(a[k], b[k]) for k in a
+            )
+        if type(a) is not type(b):
+            return False
+        return bool(a == b)
+
+    @staticmethod
+    def _json_in(value: Any, values: List[Any]) -> bool:
+        return any(OCIUtils._json_equal(value, v) for v in values)
 
     @staticmethod
     def resolve_schema_refs(schema: Dict[str, Any]) -> Dict[str, Any]:

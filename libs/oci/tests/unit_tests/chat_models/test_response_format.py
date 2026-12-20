@@ -830,3 +830,231 @@ def test_find_recursive_schema_ref_looks_through_ref_siblings() -> None:
         )
         == "Node"
     )
+
+
+# --- review round 2 on the $ref sibling merge -------------------------------
+
+
+def _resolve(schema: dict) -> dict:
+    from langchain_oci.common.utils import OCIUtils
+
+    return OCIUtils.resolve_schema_refs(schema)
+
+
+@pytest.mark.parametrize(
+    ("sibling", "definition", "sibling_key", "definition_key"),
+    [
+        # A definition that closes its object must not start to permit the
+        # names a sibling patternProperties matches.
+        (
+            {"patternProperties": {"^x-": {"type": "string"}}},
+            {
+                "type": "object",
+                "properties": {"id": {"type": "integer"}},
+                "additionalProperties": False,
+            },
+            "patternProperties",
+            "additionalProperties",
+        ),
+        # Nor must it start to permit the sibling's extra properties.
+        (
+            {"properties": {"extra": {"type": "string"}}},
+            {
+                "type": "object",
+                "properties": {"id": {"type": "integer"}},
+                "additionalProperties": False,
+            },
+            "properties",
+            "additionalProperties",
+        ),
+        # The other direction: a closing sibling would see the definition's
+        # properties instead of rejecting every name.
+        (
+            {"additionalProperties": False},
+            {"type": "object", "properties": {"id": {"type": "integer"}}},
+            "additionalProperties",
+            "properties",
+        ),
+        (
+            {"unevaluatedProperties": False},
+            {"type": "object", "patternProperties": {"^x-": {}}},
+            "unevaluatedProperties",
+            "patternProperties",
+        ),
+        # Arrays: items covers the positions prefixItems does not.
+        (
+            {"prefixItems": [{"type": "string"}]},
+            {"type": "array", "items": {"type": "integer"}},
+            "prefixItems",
+            "items",
+        ),
+        (
+            {"items": False},
+            {"type": "array", "prefixItems": [{"type": "string"}]},
+            "items",
+            "prefixItems",
+        ),
+        # contains / minContains and if / then only mean something together.
+        (
+            {"minContains": 2},
+            {"type": "array", "contains": {"type": "integer"}},
+            "minContains",
+            "contains",
+        ),
+        (
+            {"then": {"required": ["b"]}},
+            {"type": "object", "if": {"required": ["a"]}},
+            "then",
+            "if",
+        ),
+    ],
+)
+def test_resolve_schema_refs_rejects_siblings_that_change_a_keyword_scope(
+    sibling: dict, definition: dict, sibling_key: str, definition_key: str
+) -> None:
+    schema = {
+        "type": "object",
+        "properties": {"value": {"$ref": "#/$defs/Value", **sibling}},
+        "$defs": {"Value": definition},
+    }
+    with pytest.raises(ValueError, match=f"'{sibling_key}'.*'{definition_key}'"):
+        _resolve(schema)
+
+
+def test_resolve_schema_refs_keeps_scoped_keywords_that_are_identical() -> None:
+    """Repeating the definition's own properties next to the $ref changes nothing."""
+    definition = {
+        "type": "object",
+        "properties": {"id": {"type": "integer"}},
+        "additionalProperties": False,
+    }
+    schema = {
+        "type": "object",
+        "properties": {
+            "value": {
+                "$ref": "#/$defs/Value",
+                "properties": {"id": {"type": "integer"}},
+                "description": "same shape",
+            }
+        },
+        "$defs": {"Value": definition},
+    }
+    resolved = _resolve(schema)
+    assert resolved["properties"]["value"] == {
+        **definition,
+        "description": "same shape",
+    }
+
+
+def test_resolve_schema_refs_allows_scoped_keywords_without_a_counterpart() -> None:
+    """properties next to a $ref whose definition has no closing keyword is fine."""
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "value": {
+                "$ref": "#/$defs/Value",
+                "properties": {"extra": {"type": "string"}},
+            }
+        },
+        "$defs": {
+            "Value": {"type": "object", "properties": {"id": {"type": "integer"}}}
+        },
+    }
+    with pytest.raises(ValueError, match="Schema keyword 'properties'"):
+        # Both sides set properties differently: still the plain conflict.
+        _resolve(schema)
+    schema["$defs"]["Value"] = {"type": "object", "minProperties": 1}
+    assert _resolve(schema)["properties"]["value"] == {
+        "type": "object",
+        "minProperties": 1,
+        "properties": {"extra": {"type": "string"}},
+    }
+
+
+def test_enum_intersection_uses_json_equality() -> None:
+    """true and 1 are different JSON values even though Python equates them."""
+    schema = {
+        "type": "object",
+        "properties": {"value": {"$ref": "#/$defs/Value", "enum": [1, "common"]}},
+        "$defs": {"Value": {"enum": [True, "common"]}},
+    }
+    assert _resolve(schema)["properties"]["value"]["enum"] == ["common"]
+
+
+def test_enum_intersection_treats_equal_numbers_as_one_value() -> None:
+    schema = {
+        "type": "object",
+        "properties": {"value": {"$ref": "#/$defs/Value", "enum": [1.0, 2, "x"]}},
+        "$defs": {"Value": {"type": "number", "enum": [1, 2.0, 3]}},
+    }
+    assert _resolve(schema)["properties"]["value"]["enum"] == [1, 2.0]
+
+
+def test_enum_with_no_json_common_value_is_rejected() -> None:
+    schema = {
+        "type": "object",
+        "properties": {"value": {"$ref": "#/$defs/Value", "enum": [1, 0]}},
+        "$defs": {"Value": {"enum": [True, False]}},
+    }
+    with pytest.raises(ValueError, match="Schema keyword 'enum'"):
+        _resolve(schema)
+
+
+def test_equal_looking_keywords_of_different_json_types_conflict() -> None:
+    """const: 1 next to const: true is a conflict, not the same value."""
+    schema = {
+        "type": "object",
+        "properties": {"value": {"$ref": "#/$defs/Value", "const": 1}},
+        "$defs": {"Value": {"const": True}},
+    }
+    with pytest.raises(ValueError, match="Schema keyword 'const'"):
+        _resolve(schema)
+
+
+def test_required_union_keeps_each_name_once() -> None:
+    schema = {
+        "type": "object",
+        "properties": {"value": {"$ref": "#/$defs/Value", "required": ["b", "a"]}},
+        "$defs": {"Value": {"type": "object", "required": ["a"]}},
+    }
+    assert _resolve(schema)["properties"]["value"]["required"] == ["a", "b"]
+
+
+def test_false_definition_with_siblings_stays_false() -> None:
+    """A false schema accepts nothing; a sibling description cannot change that."""
+    schema = {
+        "type": "object",
+        "properties": {
+            "never": {"$ref": "#/$defs/Never", "description": "cannot be set"},
+            "plain": {"$ref": "#/$defs/Never"},
+        },
+        "$defs": {"Never": False},
+    }
+    resolved = _resolve(schema)
+    assert resolved["properties"] == {"never": False, "plain": False}
+
+
+def test_true_definition_with_siblings_leaves_the_siblings() -> None:
+    schema = {
+        "type": "object",
+        "properties": {
+            "anything": {"$ref": "#/$defs/Any", "type": "string", "minLength": 1},
+            "plain": {"$ref": "#/$defs/Any"},
+        },
+        "$defs": {"Any": True},
+    }
+    resolved = _resolve(schema)
+    assert resolved["properties"] == {
+        "anything": {"type": "string", "minLength": 1},
+        "plain": True,
+    }
+
+
+def test_a_definition_that_is_not_a_schema_is_rejected() -> None:
+    schema = {
+        "type": "object",
+        "properties": {"value": {"$ref": "#/$defs/Odd", "description": "x"}},
+        "$defs": {"Odd": "string"},
+    }
+    with pytest.raises(ValueError, match="not a schema object or boolean"):
+        _resolve(schema)
