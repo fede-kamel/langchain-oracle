@@ -614,7 +614,25 @@ class TestAsyncClientErrorHandling:
 
 
 class TestAsyncStreamParsing:
-    """Tests for SSE stream parsing."""
+    """Tests for SSE stream parsing.
+
+    The fallback parser reads the body in bounded chunks and splits lines
+    itself (#398), so these feed a real ``aiohttp.StreamReader``.
+    """
+
+    @staticmethod
+    def _reader(payload: bytes, limit: int = 256 * 1024) -> Any:
+        from unittest.mock import Mock
+
+        from aiohttp import StreamReader
+
+        reader = StreamReader(Mock(_reading_paused=False), limit=limit)
+        reader.feed_data(payload)
+        reader.feed_eof()
+        return reader
+
+    async def _events(self, client, payload: bytes) -> list:
+        return [event async for event in client._parse_sse_async(self._reader(payload))]
 
     @pytest.mark.asyncio
     async def test_parse_sse_async_valid_data(self, mock_signer):
@@ -623,34 +641,10 @@ class TestAsyncStreamParsing:
             service_endpoint="https://test.endpoint.com",
             signer=mock_signer,
         )
+        payload = b'data: {"message": "hello"}\n\ndata: {"message": "world"}\n'
+        events = await self._events(client, payload)
 
-        class MockStreamReader:
-            def __init__(self, lines):
-                self.lines = iter(lines)
-
-            def __aiter__(self):
-                return self
-
-            async def __anext__(self):
-                try:
-                    return next(self.lines)
-                except StopIteration:
-                    raise StopAsyncIteration
-
-        sse_lines = [
-            b'data: {"message": "hello"}',
-            b"",  # Empty line should be skipped
-            b'data: {"message": "world"}',
-        ]
-
-        stream = MockStreamReader(sse_lines)
-        events = []
-        async for event in client._parse_sse_async(stream):  # type: ignore[arg-type]
-            events.append(event)
-
-        assert len(events) == 2
-        assert events[0] == {"message": "hello"}
-        assert events[1] == {"message": "world"}
+        assert events == [{"message": "hello"}, {"message": "world"}]
 
     @pytest.mark.asyncio
     async def test_parse_sse_async_done_marker(self, mock_signer):
@@ -659,32 +653,11 @@ class TestAsyncStreamParsing:
             service_endpoint="https://test.endpoint.com",
             signer=mock_signer,
         )
+        events = await self._events(
+            client, b'data: {"message": "hello"}\ndata: [DONE]\n'
+        )
 
-        class MockStreamReader:
-            def __init__(self, lines):
-                self.lines = iter(lines)
-
-            def __aiter__(self):
-                return self
-
-            async def __anext__(self):
-                try:
-                    return next(self.lines)
-                except StopIteration:
-                    raise StopAsyncIteration
-
-        sse_lines = [
-            b'data: {"message": "hello"}',
-            b"data: [DONE]",
-        ]
-
-        stream = MockStreamReader(sse_lines)
-        events = []
-        async for event in client._parse_sse_async(stream):  # type: ignore[arg-type]
-            events.append(event)
-
-        assert len(events) == 1
-        assert events[0] == {"message": "hello"}
+        assert events == [{"message": "hello"}]
 
     @pytest.mark.asyncio
     async def test_parse_sse_async_invalid_json(self, mock_signer):
@@ -693,34 +666,14 @@ class TestAsyncStreamParsing:
             service_endpoint="https://test.endpoint.com",
             signer=mock_signer,
         )
+        payload = (
+            b'data: {"valid": "json"}\n'
+            b"data: {invalid json}\n"
+            b'data: {"another": "valid"}\n'
+        )
+        events = await self._events(client, payload)
 
-        class MockStreamReader:
-            def __init__(self, lines):
-                self.lines = iter(lines)
-
-            def __aiter__(self):
-                return self
-
-            async def __anext__(self):
-                try:
-                    return next(self.lines)
-                except StopIteration:
-                    raise StopAsyncIteration
-
-        sse_lines = [
-            b'data: {"valid": "json"}',
-            b"data: {invalid json}",
-            b'data: {"another": "valid"}',
-        ]
-
-        stream = MockStreamReader(sse_lines)
-        events = []
-        async for event in client._parse_sse_async(stream):  # type: ignore[arg-type]
-            events.append(event)
-
-        assert len(events) == 2
-        assert events[0] == {"valid": "json"}
-        assert events[1] == {"another": "valid"}
+        assert events == [{"valid": "json"}, {"another": "valid"}]
 
 
 class TestAsyncGenerationEdgeCases:

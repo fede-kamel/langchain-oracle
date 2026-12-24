@@ -26,6 +26,7 @@ from typing import (
     Optional,
     Tuple,
     Union,
+    cast,
 )
 
 import aiohttp
@@ -96,6 +97,25 @@ def _get_oci_genai_api_version() -> str:
 OCI_GENAI_API_VERSION = _get_oci_genai_api_version()
 
 
+class OCIAsyncSSEEventTooLarge(RuntimeError):
+    """One Server-Sent Event line from the aiohttp transport exceeded the cap.
+
+    Raised by :meth:`OCIAsyncClient._parse_sse_async` when a single ``data:``
+    line grows past ``OCIAsyncClient.max_sse_event_bytes``. The message
+    carries sizes only, never the payload.
+    """
+
+    def __init__(self, size: int, limit: int) -> None:
+        self.size = size
+        self.limit = limit
+        super().__init__(
+            f"Server-Sent Event line of at least {size} bytes exceeds the "
+            f"{limit}-byte limit of the aiohttp transport; raise "
+            "OCIAsyncClient.max_sse_event_bytes if the model legitimately "
+            "emits larger events."
+        )
+
+
 class OCIAsyncRequestError(RuntimeError):
     """Non-200 response from the async OCI GenAI REST call.
 
@@ -130,6 +150,15 @@ class OCIAsyncClient:
     to the native client at construction. On the fallback transport the
     read timeout bounds each request unless a per-call ``timeout`` is given.
     """
+
+    #: Largest single Server-Sent Event line the aiohttp fallback accepts.
+    #: aiohttp's line reader caps lines at twice its 256 KiB read buffer and
+    #: raises ``LineTooLong`` (payload included) above that, so the fallback
+    #: reads bounded chunks instead and enforces this cap itself.
+    max_sse_event_bytes: int = 16 * 1024 * 1024
+
+    #: Size of each read from the response body while parsing SSE.
+    sse_read_chunk_bytes: int = 64 * 1024
 
     def __init__(
         self,
@@ -390,27 +419,64 @@ class OCIAsyncClient:
         Yields:
             Parsed JSON objects from SSE data lines.
 
+        Raises:
+            OCIAsyncSSEEventTooLarge: a single line grew past
+                ``max_sse_event_bytes``; the message carries sizes only.
+
         Note:
+            The body is read in ``sse_read_chunk_bytes`` pieces and split on
+            newlines here rather than iterated line by line: aiohttp's line
+            reader raises ``LineTooLong`` (with the payload in the message)
+            for any line over twice its read buffer, 512 KiB by default, and
+            a large JSON event is a single ``data:`` line (#398). A line
+            split across network reads is reassembled before parsing.
+
             Newlines within LLM response content don't affect parsing because:
             1. SSE uses double newline (\\n\\n) as event delimiter, not single \\n
             2. We only process lines starting with "data:" prefix
             3. Content is JSON-encoded, so literal newlines become escaped \\n
         """
-        async for line in content:
-            line = line.strip()
-            if not line:
-                continue
+        buffer = bytearray()
+        async for chunk in content.iter_chunked(self.sse_read_chunk_bytes):
+            buffer.extend(chunk)
+            while True:
+                newline = buffer.find(b"\n")
+                if newline < 0:
+                    break
+                line = bytes(buffer[:newline])
+                del buffer[: newline + 1]
+                if len(line) > self.max_sse_event_bytes:
+                    raise OCIAsyncSSEEventTooLarge(len(line), self.max_sse_event_bytes)
+                event = self._sse_line_to_event(line)
+                if event is not None:
+                    yield event
+            if len(buffer) > self.max_sse_event_bytes:
+                raise OCIAsyncSSEEventTooLarge(len(buffer), self.max_sse_event_bytes)
+        # A final line without a trailing newline is still an event.
+        if buffer:
+            event = self._sse_line_to_event(bytes(buffer))
+            if event is not None:
+                yield event
 
-            decoded = line.decode("utf-8")
+    @staticmethod
+    def _sse_line_to_event(line: bytes) -> Optional[Dict[str, Any]]:
+        """Return the JSON payload of one ``data:`` line, or None to skip it."""
+        line = line.strip()
+        if not line:
+            return None
 
-            # SSE format: "data: {...}"
-            if decoded.lower().startswith("data:"):
-                data = decoded[5:].strip()
-                if data and not data.startswith("[DONE]"):
-                    try:
-                        yield json.loads(data)
-                    except json.JSONDecodeError:
-                        continue
+        decoded = line.decode("utf-8")
+
+        # SSE format: "data: {...}"
+        if not decoded.lower().startswith("data:"):
+            return None
+        data = decoded[5:].strip()
+        if not data or data.startswith("[DONE]"):
+            return None
+        try:
+            return cast(Dict[str, Any], json.loads(data))
+        except json.JSONDecodeError:
+            return None
 
     async def chat_async(
         self,
