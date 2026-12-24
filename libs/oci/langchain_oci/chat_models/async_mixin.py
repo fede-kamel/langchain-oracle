@@ -10,10 +10,13 @@ keeping the main module clean and focused.
 import json
 import uuid
 from functools import cached_property
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional, cast
 
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
-from langchain_core.language_models.chat_models import agenerate_from_stream
+from langchain_core.language_models.chat_models import (
+    BaseChatModel,
+    agenerate_from_stream,
+)
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, ToolCall
 from langchain_core.messages.ai import UsageMetadata
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
@@ -106,6 +109,20 @@ class ChatOCIGenAIAsyncMixin:
         Returns:
             ChatResult with generated response.
         """
+        if self.use_responses_api:  # type: ignore[attr-defined]
+            # The Responses API transport is the synchronous REST path in
+            # ``_call_responses_api``; the aiohttp/SDK async client below only
+            # speaks the Chat API. Run ``_generate`` in a worker thread, as
+            # langchain-core's default ``_agenerate`` does, so ``ainvoke`` hits
+            # ``/v1/responses`` exactly like ``invoke`` (see #397).
+            return await BaseChatModel._agenerate(
+                cast(BaseChatModel, self),
+                messages,
+                stop=stop,
+                run_manager=run_manager,
+                **kwargs,
+            )
+
         if self.is_stream:  # type: ignore[attr-defined]
             stream_iter = self._astream(
                 messages, stop=stop, run_manager=run_manager, **kwargs
@@ -198,6 +215,20 @@ class ChatOCIGenAIAsyncMixin:
         Yields:
             ChatGenerationChunk objects as they arrive.
         """
+        if self.use_responses_api:  # type: ignore[attr-defined]
+            # Same as ``_agenerate``: drive the synchronous SSE reader in
+            # ``_stream_responses_api`` from a worker thread, one chunk per
+            # ``next()``, so ``astream`` uses the Responses API too (#397).
+            async for chunk in BaseChatModel._astream(
+                cast(BaseChatModel, self),
+                messages,
+                stop=stop,
+                run_manager=run_manager,
+                **kwargs,
+            ):
+                yield chunk
+            return
+
         client = self._async_client
         request_data = self._prepare_async_request(
             messages, stop, stream=True, **kwargs
